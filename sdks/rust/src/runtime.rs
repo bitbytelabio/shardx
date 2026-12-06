@@ -954,7 +954,7 @@ fn zip_listing(archive: &Path) -> Result<ZipListing> {
         let f = zip.by_index_raw(i)?;
         unpacked = unpacked.saturating_add(f.size());
         // Zips produced on Windows store backslashes; compare on one spelling.
-        let n = f.name().replace('\\', "/");
+        let n = f.name()?.replace('\\', "/");
         names.push(n.strip_prefix("./").map(str::to_string).unwrap_or(n));
     }
     Ok(ZipListing { names, unpacked })
@@ -1540,6 +1540,7 @@ fn steal_lock(path: &Path, seen: &LockInfo, token: &str) {
 /// (preserves symlinks + exec bits the `zip` crate drops); on Windows use
 /// the `zip` crate (no symlinks/exec bits to preserve there).
 fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
+    check_archive(zip_path)?;
     fs::create_dir_all(dest)?;
     #[cfg(unix)]
     {
@@ -1572,6 +1573,63 @@ fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
         archive.extract(dest)?;
         Ok(())
     }
+}
+
+/// Refuse an archive before anything unpacks it: local and central headers that disagree (what
+/// `unzip` writes is not what the listing names), entries that leave the folder they unpack into,
+/// and symlinks that point out of it or carry an oversized target.
+fn check_archive(archive: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(fs::File::open(archive)?)?;
+    zip.validate_header_consistency().context("zip headers disagree")?;
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i)?;
+        let name = f.name()?.into_owned();
+        // `enclosed_name` quietly makes `/abs` relative; an absolute name is refused outright.
+        let rel = match f.enclosed_name() {
+            Some(rel) if !name.starts_with(['/', '\\']) => rel,
+            _ => anyhow::bail!("archive entry {name:?} leaves the folder it unpacks into"),
+        };
+        if f.is_symlink() {
+            let mut buf = Vec::new();
+            (&mut f).take(4097).read_to_end(&mut buf)?;
+            if buf.len() > 4096 {
+                anyhow::bail!("archive symlink {name:?} has an oversized target");
+            }
+            if !link_stays_inside(&rel, &String::from_utf8_lossy(&buf)) {
+                anyhow::bail!("archive symlink {name:?} points outside the archive");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a symlink at `entry` (relative to the unpack folder) pointing at `target` resolves
+/// inside that folder.
+fn link_stays_inside(entry: &Path, target: &str) -> bool {
+    use std::path::Component;
+    if target.is_empty() || Path::new(target).is_absolute() || (cfg!(windows) && target.contains(':')) {
+        return false;
+    }
+    let mut depth: i64 = 0;
+    for c in entry.parent().into_iter().flat_map(Path::components) {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => depth -= 1,
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    for c in Path::new(target).components() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir if depth <= 0 => return false,
+            Component::ParentDir => depth -= 1,
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
 }
 
 /// Add +x to every ELF/Mach-O file under `root` (Windows zip producers drop
@@ -2515,5 +2573,102 @@ pub(crate) mod profile_dir_tests {
         assert!(!profile_in_use(&d));
         remove_profile_dir(&d, Duration::from_secs(5), |p| fs::remove_dir_all(p)).unwrap();
         assert!(!d.exists());
+    }
+}
+
+#[cfg(test)]
+mod archive_check_tests {
+    use super::*;
+    use std::io::Write;
+
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    fn opts() -> SimpleFileOptions {
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+    }
+
+    fn build(f: impl FnOnce(&mut ZipWriter<io::Cursor<Vec<u8>>>)) -> Vec<u8> {
+        let mut w = ZipWriter::new(io::Cursor::new(Vec::new()));
+        f(&mut w);
+        w.finish().unwrap().into_inner()
+    }
+
+    fn file(w: &mut ZipWriter<io::Cursor<Vec<u8>>>, name: &str, body: &str) {
+        w.start_file(name, opts()).unwrap();
+        w.write_all(body.as_bytes()).unwrap();
+    }
+
+    fn check(bytes: &[u8]) -> Result<()> {
+        let dir = tempdir();
+        let path = dir.join("a.zip");
+        fs::write(&path, bytes).unwrap();
+        let r = check_archive(&path);
+        let _ = fs::remove_dir_all(&dir);
+        r
+    }
+
+    fn tempdir() -> PathBuf {
+        use std::sync::atomic::AtomicUsize;
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "shardx-archive-check-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn refuses_parent_dir_entry() {
+        let err = check(&build(|w| file(w, "../evil.txt", "x"))).unwrap_err();
+        assert!(format!("{err:#}").contains("leaves the folder"), "{err:#}");
+    }
+
+    #[test]
+    fn refuses_absolute_entry() {
+        let err = check(&build(|w| file(w, "/abs.txt", "x"))).unwrap_err();
+        assert!(format!("{err:#}").contains("leaves the folder"), "{err:#}");
+    }
+
+    #[test]
+    fn refuses_symlink_out_and_keeps_framework_link() {
+        let out = build(|w| {
+            w.add_symlink("a/link", "../../outside", opts()).unwrap();
+        });
+        let err = check(&out).unwrap_err();
+        assert!(format!("{err:#}").contains("points outside"), "{err:#}");
+
+        let framework = build(|w| {
+            file(w, "Fw/Versions/A/x", "x");
+            w.add_symlink("Fw/Versions/Current", "A", opts()).unwrap();
+        });
+        check(&framework).unwrap();
+    }
+
+    #[test]
+    fn refuses_local_header_that_disagrees_with_central() {
+        let mut bytes = build(|w| file(w, "aaaa.txt", "x"));
+        // The first local header starts at 0; its name follows the 30-byte fixed part.
+        assert_eq!(&bytes[30..38], b"aaaa.txt");
+        bytes[30..34].copy_from_slice(b"bbbb");
+        let err = check(&bytes).unwrap_err();
+        assert!(format!("{err:#}").contains("headers disagree"), "{err:#}");
+    }
+
+    #[test]
+    fn accepts_plain_archive() {
+        check(&build(|w| file(w, "dir/file.txt", "hello"))).unwrap();
+    }
+
+    #[test]
+    fn link_depth_rules() {
+        assert!(link_stays_inside(Path::new("a/b/link"), "../c"));
+        assert!(link_stays_inside(Path::new("a/b/link"), "../../c"));
+        assert!(!link_stays_inside(Path::new("a/b/link"), "../../../c"));
+        assert!(!link_stays_inside(Path::new("link"), "x/../../y"));
+        assert!(!link_stays_inside(Path::new("link"), "/etc/passwd"));
+        assert!(!link_stays_inside(Path::new("link"), ""));
     }
 }

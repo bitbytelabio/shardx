@@ -591,6 +591,7 @@ pub(crate) fn install_package(bytes: &[u8], archive_offset: usize, version: &str
 
 fn unzip_within(archive: &[u8], dst: &Path, max: u64, most: usize) -> Result<()> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).context("not a zip/crx archive")?;
+    zip.validate_header_consistency().context("the package's zip headers disagree")?;
     if zip.len() > most {
         bail!("the archive holds more than {most} files");
     }
