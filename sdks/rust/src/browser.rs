@@ -561,6 +561,47 @@ pub(crate) fn clear_for_write(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Largest profile metadata file [`read_profile_file`] reads.
+const PROFILE_FILE_MAX: u64 = 8 << 20;
+
+/// Read a file in a profile folder, which may belong to the engine's user (`run_as`): a symlink,
+/// a hard link, anything but a regular file, or more than 8 MiB is refused rather than followed,
+/// blocked on, or read without end.
+pub(crate) fn read_profile_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    let shared = {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() > 1
+    };
+    #[cfg(not(unix))]
+    let shared = false;
+    if !meta.is_file() || shared || meta.len() > PROFILE_FILE_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a plain file of at most 8 MiB", path.display()),
+        ));
+    }
+    let mut text = String::new();
+    file.take(PROFILE_FILE_MAX + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > PROFILE_FILE_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} grew past 8 MiB while read", path.display()),
+        ));
+    }
+    Ok(text)
+}
+
 /// Give the profile folder to `who` (owner, mode 0700) and everything in it, without following
 /// symlinks; hard-linked files are removed instead, since chowning one would hand over the file
 /// it shares an inode with.
@@ -792,5 +833,27 @@ mod clear_for_write_tests {
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
         assert_eq!(std::fs::read_to_string(&sym).unwrap(), "new");
         clear_for_write(&t.0.join("missing")).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod read_profile_file_tests {
+    use super::read_profile_file;
+    use crate::runtime::profile_dir_tests::tmp;
+
+    #[test]
+    fn links_and_special_files_are_refused() {
+        let t = tmp();
+        let outside = t.0.join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let sym = t.0.join("profile.json");
+        std::os::unix::fs::symlink(&outside, &sym).unwrap();
+        assert!(read_profile_file(&sym).is_err());
+        let hard = t.0.join("hard.json");
+        std::fs::hard_link(&outside, &hard).unwrap();
+        assert!(read_profile_file(&hard).is_err());
+        assert!(read_profile_file(std::path::Path::new("/dev/zero")).is_err());
+        std::fs::remove_file(&hard).unwrap();
+        assert_eq!(read_profile_file(&outside).unwrap(), "{}");
     }
 }

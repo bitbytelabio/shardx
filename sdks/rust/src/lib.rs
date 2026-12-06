@@ -249,7 +249,7 @@ impl ShardX {
         if !path.exists() {
             return Err(anyhow!("saved profile '{id}' not found"));
         }
-        let config: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        let config: Value = serde_json::from_str(&browser::read_profile_file(&path)?)?;
         Ok(Profile::new(config, Some(id.to_string())))
     }
 

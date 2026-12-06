@@ -1591,6 +1591,11 @@ fn check_archive(archive: &Path) -> Result<()> {
             _ => anyhow::bail!("archive entry {name:?} leaves the folder it unpacks into"),
         };
         if f.is_symlink() {
+            // `enclosed_name` splits on `\` as well, `unzip` on Unix does not: the depth it counts
+            // would not be the depth the link lands at.
+            if name.contains('\\') {
+                anyhow::bail!("archive symlink {name:?} has a backslash in its name");
+            }
             let mut buf = Vec::new();
             (&mut f).take(4097).read_to_end(&mut buf)?;
             if buf.len() > 4096 {
@@ -2639,6 +2644,12 @@ mod archive_check_tests {
         });
         let err = check(&out).unwrap_err();
         assert!(format!("{err:#}").contains("points outside"), "{err:#}");
+
+        let backslash = build(|w| {
+            w.add_symlink("a\\b\\link", "../../x", opts()).unwrap();
+        });
+        let err = check(&backslash).unwrap_err();
+        assert!(format!("{err:#}").contains("backslash"), "{err:#}");
 
         let framework = build(|w| {
             file(w, "Fw/Versions/A/x", "x");
