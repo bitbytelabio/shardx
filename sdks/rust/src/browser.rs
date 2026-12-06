@@ -71,10 +71,31 @@ pub enum WebRtcMode {
     TcpOnly,
 }
 
+/// Run the engine as another user (Unix, caller must be root). The profile folder is handed to it
+/// before the start; nothing may run as this uid while `launch` prepares the profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunAs {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// CDP over `--remote-debugging-pipe`: NUL-terminated JSON, the engine reads fd 3 and writes fd 4.
+#[cfg(unix)]
+pub struct CdpPipe {
+    pub to_browser: std::os::fd::OwnedFd,
+    pub from_browser: std::os::fd::OwnedFd,
+}
+
 #[derive(Default)]
 pub struct LaunchOptions {
     pub proxy: Option<String>,
     pub cdp: bool,
+    /// With `cdp`: CDP over `--remote-debugging-pipe` instead of a TCP port no other local user can
+    /// then reach. Unix only; `cdp_url` stays None, take the ends with
+    /// [`BrowserSession::take_cdp_pipe`].
+    pub cdp_pipe: bool,
+    /// The engine's user; None keeps ours.
+    pub run_as: Option<RunAs>,
     pub headless: bool,
     /// With `headless`: one process, about half the memory (a page crash closes the browser).
     pub light: bool,
@@ -119,9 +140,29 @@ pub struct BrowserSession {
     pub geo: Option<GeoInfo>,
     child: Option<Child>,
     stopped: bool,
+    #[cfg(unix)]
+    cdp_pipe: Option<CdpPipe>,
 }
 
 impl BrowserSession {
+    /// The CDP pipe ends of a `cdp_pipe` launch; None once taken.
+    #[cfg(unix)]
+    pub fn take_cdp_pipe(&mut self) -> Option<CdpPipe> {
+        self.cdp_pipe.take()
+    }
+
+    /// Whether the pipe ends of a `cdp_pipe` launch are still here to take.
+    pub fn has_cdp_pipe(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.cdp_pipe.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     /// Close the engine and return once it has let go of the profile. Idempotent. A session with
     /// CDP is closed the way the launcher closes it, with `Browser.close`; then SIGTERM on Unix;
     /// a kill is the last resort.
@@ -298,14 +339,22 @@ impl Browser {
         }
         apply_noise_seeds(&mut profile.config, &profile.id);
         let fp_file = udd.join("fingerprint.json");
+        clear_for_write(&fp_file)?;
         std::fs::write(&fp_file, serde_json::to_string(&profile.config)?)?;
 
         // Widevine from Google before the first start, through this profile's proxy:
         // Chrome ships with its CDM and this engine does not.
         let cdm = self.runtime.widevine_cache_dir();
         crate::widevine::ensure_widevine(&cdm, &self.runtime.chromium_version(), route.as_ref()).await;
-        // Keep a newer CDM the engine fetched for itself, then hand the cached one to this profile.
-        if let Err(e) = crate::widevine::harvest_widevine(&cdm, &udd) {
+        if opts.run_as.is_some() {
+            // The profile belongs to another user: nothing is copied out of it (the copy follows
+            // links), and its CDM is put back from scratch.
+            match std::fs::remove_dir_all(udd.join("WidevineCdm")) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        } else if let Err(e) = crate::widevine::harvest_widevine(&cdm, &udd) {
+            // Keep a newer CDM the engine fetched for itself, then hand the cached one to this profile.
             eprintln!("[shardx] Widevine harvest skipped: {e:#}");
         }
         if let Err(e) = crate::widevine::install_widevine(&cdm, &udd) {
@@ -375,8 +424,15 @@ impl Browser {
         if opts.cdp {
             let marker = udd.join("DevToolsActivePort");
             let _ = std::fs::remove_file(&marker);
-            argv.push("--remote-debugging-port=0".into());
-            argv.push("--remote-allow-origins=*".into());
+            if opts.cdp_pipe {
+                if cfg!(not(unix)) {
+                    anyhow::bail!("cdp_pipe needs Unix");
+                }
+                argv.push("--remote-debugging-pipe".into());
+            } else {
+                argv.push("--remote-debugging-port=0".into());
+                argv.push("--remote-allow-origins=*".into());
+            }
             // Gates the Motion domain, which every synthesised click and
             // keystroke goes through. Without it `Motion.createPointer` comes
             // back as "wasn't found": the domain is absent from
@@ -403,10 +459,31 @@ impl Browser {
         for (k, v) in &opts.env {
             cmd.env(k, v);
         }
+        #[cfg(unix)]
+        if let Some(who) = opts.run_as {
+            use std::os::unix::process::CommandExt;
+            hand_over(&udd, who)?;
+            // std drops the supplementary groups too when we are root and set none.
+            cmd.uid(who.uid).gid(who.gid);
+        }
+        #[cfg(not(unix))]
+        if opts.run_as.is_some() {
+            anyhow::bail!("run_as needs Unix");
+        }
+        #[cfg(unix)]
+        let (cdp_pipe, child_ends) = if opts.cdp && opts.cdp_pipe {
+            let (ours, theirs) = attach_cdp_pipe(&mut cmd)?;
+            (Some(ours), Some(theirs))
+        } else {
+            (None, None)
+        };
         let child = cmd.spawn()?;
+        // Ours closed, the engine holds the only write end: its exit reads as EOF here.
+        #[cfg(unix)]
+        drop(child_ends);
         let pid = child.id();
 
-        let cdp_url = if opts.cdp {
+        let cdp_url = if opts.cdp && !opts.cdp_pipe {
             read_cdp_endpoint(&udd, 15_000).await
         } else {
             None
@@ -423,8 +500,111 @@ impl Browser {
             geo,
             child: Some(child),
             stopped: false,
+            #[cfg(unix)]
+            cdp_pipe,
         })
     }
+}
+
+/// Wire a fresh pipe pair to the child's fd 3 (it reads) and fd 4 (it writes). Returns our ends
+/// and the child's, which the caller drops once the child is spawned.
+#[cfg(unix)]
+fn attach_cdp_pipe(cmd: &mut Command) -> std::io::Result<(CdpPipe, [std::os::fd::OwnedFd; 2])> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    // Both pairs are close-on-exec; only the dup2'd copies reach the engine.
+    let (in_r, in_w) = std::io::pipe()?;
+    let (out_r, out_w) = std::io::pipe()?;
+    let (r, w) = (in_r.as_raw_fd(), out_w.as_raw_fd());
+    // SAFETY: the closure runs between fork and exec and only makes async-signal-safe syscalls
+    // (fcntl, dup2, close) on fds that stay open in the parent until spawn returns; it allocates
+    // nothing. Moving both ends above 4 first keeps one dup2 from closing the other's source.
+    unsafe {
+        cmd.pre_exec(move || {
+            let r2 = libc::fcntl(r, libc::F_DUPFD, 5);
+            if r2 < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let w2 = libc::fcntl(w, libc::F_DUPFD, 5);
+            if w2 < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(r2, 3) < 0 || libc::dup2(w2, 4) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(r2);
+            libc::close(w2);
+            Ok(())
+        });
+    }
+    Ok((CdpPipe { to_browser: in_w.into(), from_browser: out_r.into() }, [in_r.into(), out_w.into()]))
+}
+
+/// Remove a symlink or a hard-linked file at `path` so the write that follows creates a file of
+/// its own instead of writing through the link. A missing path is fine.
+pub(crate) fn clear_for_write(path: &std::path::Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    let shared = {
+        use std::os::unix::fs::MetadataExt;
+        meta.is_file() && meta.nlink() > 1
+    };
+    #[cfg(not(unix))]
+    let shared = false;
+    if meta.file_type().is_symlink() || shared {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Give the profile folder to `who` (owner, mode 0700) and everything in it, without following
+/// symlinks; hard-linked files are removed instead, since chowning one would hand over the file
+/// it shares an inode with.
+#[cfg(unix)]
+fn hand_over(dir: &std::path::Path, who: RunAs) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        anyhow::bail!("{} is not a folder", dir.display());
+    }
+    chown_to(dir, &meta, who)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    hand_over_inside(dir, who)
+}
+
+#[cfg(unix)]
+fn hand_over_inside(dir: &std::path::Path, who: RunAs) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for entry in std::fs::read_dir(dir)? {
+        let p = entry?.path();
+        let meta = std::fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            chown_to(&p, &meta, who)?;
+            hand_over_inside(&p, who)?;
+        } else if meta.nlink() > 1 {
+            std::fs::remove_file(&p)?;
+            eprintln!("[shardx] removed a hard link from {} before handing it over", p.display());
+        } else {
+            chown_to(&p, &meta, who)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn chown_to(p: &std::path::Path, meta: &std::fs::Metadata, who: RunAs) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != who.uid || meta.gid() != who.gid {
+        std::os::unix::fs::lchown(p, Some(who.uid), Some(who.gid))?;
+    }
+    Ok(())
 }
 
 async fn read_cdp_endpoint(udd: &std::path::Path, timeout_ms: u64) -> Option<String> {
@@ -515,10 +695,102 @@ mod stop_tests {
             geo: None,
             child: Some(ours),
             stopped: false,
+            cdp_pipe: None,
         };
         let at = std::time::Instant::now();
         sess.stop().await.unwrap();
         assert!(!profile_in_use(&d));
         assert!(at.elapsed() > Duration::from_millis(400));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cdp_pipe_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// The child reads what we write on its fd 3 and answers on fd 4; its exit closes the pipe.
+    #[test]
+    fn child_talks_on_fd_3_and_4() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "head -c 5 <&3 >&4"]);
+        let (ours, theirs) = attach_cdp_pipe(&mut cmd).unwrap();
+        let mut child = cmd.spawn().unwrap();
+        drop(theirs);
+        let mut to = std::fs::File::from(ours.to_browser);
+        to.write_all(b"hello").unwrap();
+        drop(to);
+        let mut got = Vec::new();
+        std::fs::File::from(ours.from_browser).read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"hello");
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod hand_over_tests {
+    use super::*;
+    use crate::runtime::profile_dir_tests::tmp;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn me() -> RunAs {
+        // SAFETY: plain getters with no preconditions.
+        unsafe { RunAs { uid: libc::geteuid(), gid: libc::getegid() } }
+    }
+
+    #[test]
+    fn hard_links_go_symlinks_stay_and_the_outside_is_untouched() {
+        let t = tmp();
+        let outside = t.0.join("outside.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        let udd = t.0.join("profile");
+        std::fs::create_dir_all(udd.join("Default")).unwrap();
+        std::fs::write(udd.join("Default/Cookies"), "c").unwrap();
+        std::os::unix::fs::symlink(&outside, udd.join("Default/link")).unwrap();
+        std::fs::hard_link(&outside, udd.join("Default/hard")).unwrap();
+        std::fs::set_permissions(&udd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        hand_over(&udd, me()).unwrap();
+
+        assert!(std::fs::symlink_metadata(udd.join("Default/hard")).is_err(), "the hard link is gone");
+        assert!(std::fs::symlink_metadata(udd.join("Default/link")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
+        assert_eq!(std::fs::metadata(&outside).unwrap().nlink(), 1);
+        assert_eq!(std::fs::read_to_string(udd.join("Default/Cookies")).unwrap(), "c");
+        assert_eq!(std::fs::metadata(&udd).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_symlinked_profile_is_refused() {
+        let t = tmp();
+        let real = t.0.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = t.0.join("profile");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(hand_over(&link, me()).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod clear_for_write_tests {
+    use super::clear_for_write;
+    use crate::runtime::profile_dir_tests::tmp;
+
+    #[test]
+    fn a_write_does_not_go_through_a_link() {
+        let t = tmp();
+        let outside = t.0.join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let sym = t.0.join("fingerprint.json");
+        std::os::unix::fs::symlink(&outside, &sym).unwrap();
+        let hard = t.0.join("profile.json");
+        std::fs::hard_link(&outside, &hard).unwrap();
+        for p in [&sym, &hard] {
+            clear_for_write(p).unwrap();
+            std::fs::write(p, "new").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&sym).unwrap(), "new");
+        clear_for_write(&t.0.join("missing")).unwrap();
     }
 }

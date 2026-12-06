@@ -58,7 +58,9 @@ use rand::seq::SliceRandom;
 use serde_json::Value;
 
 pub use auto_resolve::{has_auto_fields, resolve_auto_fields};
-pub use browser::{Browser, BrowserSession, LaunchOptions, WebRtcMode};
+#[cfg(unix)]
+pub use browser::CdpPipe;
+pub use browser::{Browser, BrowserSession, LaunchOptions, RunAs, WebRtcMode};
 #[cfg(feature = "control")]
 pub use chromiumoxide;
 #[cfg(feature = "control")]
@@ -236,6 +238,7 @@ impl ShardX {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        browser::clear_for_write(&path)?;
         fs::write(&path, serde_json::to_string_pretty(&profile.config)?)?;
         Ok(())
     }
@@ -318,6 +321,9 @@ impl ShardX {
         profile: Profile,
         mut opts: LaunchOptions,
     ) -> Result<Session> {
+        if opts.cdp_pipe {
+            anyhow::bail!("ShardX::session drives the browser over the TCP endpoint; use launch_cdp for cdp_pipe");
+        }
         opts.cdp = true;
         let engine = self.launch(profile, opts).await?;
         if engine.cdp_url.is_none() {
@@ -341,7 +347,7 @@ impl ShardX {
     ) -> Result<BrowserSession> {
         opts.cdp = true;
         let mut session = self.launch(profile, opts).await?;
-        if session.cdp_url.is_none() {
+        if session.cdp_url.is_none() && !session.has_cdp_pipe() {
             let _ = session.stop().await;
             return Err(anyhow!(
                 "CDP endpoint unavailable — engine failed to expose remote-debugging port"
